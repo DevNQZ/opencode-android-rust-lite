@@ -1,0 +1,88 @@
+name: Build Optimized Rust APK & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+    inputs:
+      bundle_offline_assets:
+        description: "Tải kèm bộ công cụ offline (~500MB) từ Release gốc"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Rust toolchain (arm64-v8a Android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Rust oc_wrap dispatcher & C oc_preload helper (16KB page aligned)
+        run: |
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_ROOT" ]; then
+            NDK_ROOT=$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          export ANDROID_NDK_HOME="$NDK_ROOT"
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+
+          # Compile Rust oc_wrap with 16KB page alignment for Android 15+
+          RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+            cargo ndk -t arm64-v8a -p 24 \
+            --manifest-path native-rust/oc_wrap_rs/Cargo.toml \
+            build --release
+          cp native-rust/oc_wrap_rs/target/aarch64-linux-android/release/liboc_wrap \
+            app/src/main/jniLibs/arm64-v8a/liboc_wrap.so
+
+          # Compile C LD_PRELOAD helper
+          CLANG=$(find "$NDK_ROOT" -name "aarch64-linux-android24-clang" -print -quit)
+          "$CLANG" -O2 -Wall -Wextra -Werror -shared -fPIC -Wl,-z,max-page-size=16384 \
+            app/src/main/jni/oc_preload.c -ldl \
+            -o app/src/main/jniLibs/arm64-v8a/liboc_preload.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/*.so
+
+      - name: Optionally fetch pre-bundled offline assets
+        if: inputs.bundle_offline_assets == true
+        run: |
+          chmod +x scripts/fetch-assets.sh
+          ./scripts/fetch-assets.sh
+
+      - name: Build optimized release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+          ls -lh app/build/outputs/apk/release/*.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-android-rust-lite-apk
+          path: app/build/outputs/apk/release/*.apk
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/release/*.apk
+          generate_release_notes: true

@@ -1,0 +1,16 @@
+[package]
+name = "oc_wrap_rs"
+version = "5.0.5-lite"
+edition = "2021"
+description = "Lightweight Rust W^X native tool dispatcher for OpenCode Android (arm64-v8a)"
+
+[[bin]]
+name = "liboc_wrap"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

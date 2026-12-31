@@ -1,0 +1,80 @@
+#!/system/bin/sh
+# open-factory-setup: autonomous on-device toolchain verifier & setup (W^X / nativeLibraryDir mode).
+set -u
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -f "$SELF_DIR/../.oc-dispatch.tab" ] || [ -d "$SELF_DIR/../toolchain/usr" ]; then
+  H=$(cd "$SELF_DIR/.." && pwd)
+elif [ -n "${HOME:-}" ] && { [ -f "$HOME/.oc-dispatch.tab" ] || [ -d "$HOME/toolchain/usr" ]; }; then
+  H="$HOME"
+else
+  H="/data/user/0/com.zarmanah.opencode/files/server-home"
+fi
+export HOME="$H"
+TC="$H/toolchain"
+SDK="$H/android-sdk"
+mkdir -p "$H/tmp" "$H/bin" "$TC/bin" "$H/.android" 2>/dev/null
+
+echo "== 1/4 Base toolchain =="
+if [ -e "$TC/usr/lib/jvm/java-21-openjdk/bin/java" ] && [ -s "$H/.oc-dispatch.tab" ]; then
+  echo "Toolchain and native dispatcher present"
+else
+  echo "ERROR: toolchain or .oc-dispatch.tab not initialized yet"
+  exit 1
+fi
+
+EXT_WORK="${EXTERNAL_STORAGE:-/storage/emulated/0}/OpenCode"
+if [ -d "$EXT_WORK" ] || mkdir -p "$EXT_WORK" 2>/dev/null; then
+  ln -sfn "$EXT_WORK" "$H/OpenCode" 2>/dev/null
+fi
+
+echo "== 2/4 SDK and cache check =="
+ls "$SDK/platforms/android-35/android.jar" >/dev/null 2>&1 || { echo "FAIL platform-35"; exit 1; }
+ls "$SDK/build-tools/35.0.0/lib/d8.jar" >/dev/null 2>&1 || { echo "FAIL build-tools-35"; exit 1; }
+
+echo "== 3/4 Environment configuration =="
+XMX="-Xmx1536m"
+if [ -r /proc/meminfo ]; then
+  KB=$(sed -n 's/^MemTotal:[[:space:]]*\([0-9]*\).*/\1/p' /proc/meminfo 2>/dev/null)
+  MB=$(( ${KB:-4096000} / 1024 ))
+  if [ "$MB" -ge 10000 ]; then XMX="-Xmx3072m"
+  elif [ "$MB" -ge 7000 ]; then XMX="-Xmx2048m"
+  elif [ "$MB" -ge 5000 ]; then XMX="-Xmx1536m"
+  else XMX="-Xmx1024m"
+  fi
+fi
+
+mkdir -p "$H/.gradle" "$H/.android" 2>/dev/null
+GP="$H/.gradle/gradle.properties"
+touch "$GP"
+grep -q aapt2FromMavenOverride "$GP" 2>/dev/null || echo "android.aapt2FromMavenOverride=$TC/bin/aapt2" >> "$GP"
+grep -q suppressAgpWarnings "$GP" 2>/dev/null || echo "android.sync.suppressAgpWarnings=UNSUPPORTED_PROJECT_OPTION_USE" >> "$GP"
+grep -q suppressUnsupportedCompileSdk "$GP" 2>/dev/null || echo "android.suppressUnsupportedCompileSdk=35" >> "$GP"
+grep -q org.gradle.jvmargs "$GP" 2>/dev/null || echo "org.gradle.jvmargs=$XMX" >> "$GP"
+
+MKSHRC="$H/.mkshrc"
+{
+  echo 'export HOME="'"$H"'"'
+  echo 'export ANDROID_HOME="'"$H"'/android-sdk"'
+  echo 'export ANDROID_SDK_ROOT="'"$H"'/android-sdk"'
+  echo 'export JAVA_HOME="'"$TC"'/usr/lib/jvm/java-21-openjdk"'
+  echo 'export ANDROID_USER_HOME="'"$H"'/.android"'
+  echo 'export GRADLE_USER_HOME="'"$H"'/.gradle"'
+  echo 'export ANDROID_ADB_SERVER_PORT="15037"'
+  echo 'export PATH="'"$H"'/bin:'"$TC"'/bin:'"$TC"'/usr/bin:'"$H"'/android-sdk/platform-tools:'"$H"'/android-sdk/build-tools/35.0.0:'"$H"'/android-sdk/build-tools/34.0.0:/system/bin:${PATH:-}"'
+  echo 'alias gradle="gradle-oc"'
+} > "$MKSHRC"
+cp "$MKSHRC" "$H/.profile" 2>/dev/null
+cp "$MKSHRC" "$H/.bashrc" 2>/dev/null
+
+echo "== 4/4 Toolchain verification =="
+JAVA_OUT=$("$H/bin/java" -version 2>&1) || { echo "FAIL java: $JAVA_OUT"; exit 1; }
+echo "$JAVA_OUT" | head -1
+GIT_OUT=$("$H/bin/git" --version 2>&1) || { echo "FAIL git: $GIT_OUT"; exit 1; }
+echo "$GIT_OUT" | head -1
+AAPT_OUT=$("$H/bin/aapt2" version 2>&1) || { echo "FAIL aapt2: $AAPT_OUT"; exit 1; }
+echo "$AAPT_OUT" | head -1
+ADB_OUT=$("$H/bin/adb" version 2>&1) || { echo "FAIL adb: $ADB_OUT"; exit 1; }
+echo "$ADB_OUT" | head -1
+echo "platform-35 OK"
+echo "build-tools-35 OK"
+echo "Toolchain and SDK verified ($XMX)"
